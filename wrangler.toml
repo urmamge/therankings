@@ -30,6 +30,10 @@ migrations_dir = "migrations"
 binding = "PHOTOS"
 id = "311e2d1973494d2cb63679b4b5bcf1a7"
 
+# Clears out old data and unused photos early each morning.
+[triggers]
+crons = ["30 4 * * *"]
+
 [vars]
 # Address for the site (forwarded to Gmail by Cloudflare Email Routing). Request alerts come from it.
 LOGIN_EMAIL = "takeaway@rankings.matthewhearst.com"

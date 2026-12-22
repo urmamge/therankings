@@ -97,6 +97,7 @@ export function openLogin() {
         <section class="rk-block">
           <h3>Need a code?</h3>
           <p>Enter your email to ask for access. Once you've been verified you'll receive an email with your code. Codes don't expire, so it's fine if verifying takes a while.</p>
+          <p>Your email is saved so you can be sent a code and so I can see who edited what. It's deleted if your access ends, or after 90 days if you're not approved. Your IP address is kept for about a day, to stop spam.</p>
           <div class="rk-pair">
             <input class="rk-input rk-email" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Your email">
             <button type="button" class="rk-btn" data-request>Request access</button>
@@ -240,7 +241,7 @@ ${body}`);
   };
 
   const row = (r, buttons) => `<li>
-      <div><strong>${esc(r.email)}</strong>${r.wantsCode ? ' <span class="rk-tag">Wants a new code</span>' : ""}<small>Asked ${formatDate(r.createdAt)}${r.decidedAt ? `, ${{ approved: "approved", declined: "declined", revoked: "removed" }[r.status]} ${formatDate(r.decidedAt)}` : ""}</small></div>
+      <div><strong>${esc(r.email)}</strong>${r.wantsCode ? ' <span class="rk-tag">Wants a new code</span>' : ""}<small>Asked ${formatDate(r.createdAt)}${r.decidedAt ? `, ${r.status} ${formatDate(r.decidedAt)}` : ""}</small></div>
       <div class="rk-actions">${buttons.map(([action, label, cls]) => `<button type="button" class="rk-btn ${cls || ""}" data-email="${esc(r.email)}" data-action="${action}">${label}</button>`).join("")}</div>
     </li>`;
   const group = (title, items, buttons, empty) => `<section class="rk-group"><h3>${title}</h3>
@@ -253,7 +254,7 @@ ${body}`);
       groups.innerHTML =
         group("Waiting", by("pending"), [["approve", "Approve", "rk-primary"], ["decline", "Decline"]], "No one's waiting.") +
         group("Approved", by("approved"), [["approve", "Make new code"], ["remove", "Remove access", "rk-quiet"]], "No one yet.") +
-        (by("declined", "revoked").length ? group("Declined or removed", by("declined", "revoked"), [["approve", "Approve"]], "") : "");
+        (by("declined").length ? group("Declined", by("declined"), [["approve", "Approve"]], "") : "");
       auth.pending = by("pending").length + requests.filter((r) => r.wantsCode).length;
       listeners.forEach((fn) => fn(auth));
     } catch (e) {
@@ -266,7 +267,7 @@ ${body}`);
     const btn = e.target.closest("[data-action]");
     if (!btn) return;
     const { email, action } = btn.dataset;
-    if (action === "remove" && !(await confirmDialog({ title: `Remove ${email}?`, text: "They'll be logged out everywhere and their unused codes stop working.", yes: "Remove access" }))) return;
+    if (action === "remove" && !(await confirmDialog({ title: `Remove ${email}?`, text: "They'll be logged out everywhere, their unused codes stop working and their email is deleted.", yes: "Remove access" }))) return;
     btn.disabled = true;
     error.hidden = true;
     try {

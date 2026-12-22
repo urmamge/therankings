@@ -16,13 +16,24 @@ Adding a ranking: add it to `RANKINGS` in `src/worker.js` (categories, the name 
 - Anyone else enters their email under "Need a code?". The owner gets an email, approves them under Requests, and the site shows a one-time code plus the owner's draft email filled in (Open in Gmail / Copy email). The owner sends it by hand. Codes never expire, work once, and log in one device. An approved person who asks again is flagged "Wants a new code".
 - Approved people can add and edit spots but not delete them. Edit history records who made each change; only the owner sees that.
 
+## What's kept about people
+
+- The email of anyone who asks for access. It's deleted when they're removed, or 90 days after asking (or being declined) if they were never approved. Removing someone also takes their email out of the edit history.
+- The IP address of anyone who asks for access or enters a code, to limit how many tries they get. Cleared daily.
+- Logged-in devices (browser and system, like "Chrome on Windows"), until they log out or the login runs out.
+
+The daily clean-up is `scheduled` in `src/worker.js`. It also deletes photos no entry has used for a month.
+
+## The draft email
+
 The draft email is `verification-email.txt` (gitignored). Its first line is `Subject: ...`, and `{{code}}` and `{{link}}` are filled in. The Worker imports it, so it must exist to run or deploy.
 
 ## Running locally
 
 ```
-npx wrangler@3.114.0 d1 migrations apply DB --local
-npx wrangler@3.114.0 dev
+npm ci
+npx wrangler d1 migrations apply DB --local
+npx wrangler dev
 ```
 
 `.dev.vars` (gitignored) sets `DEV_MODE = "1"`, which prints the owner's request emails in the terminal instead of sending them, and `PERMANENT_CODE`.
