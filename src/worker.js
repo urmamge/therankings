@@ -39,7 +39,10 @@ const WEIGHTS = [0.5, 1, 2, 3];
 
 const SESSION_TTL = 24 * 60 * 60 * 1000; // "just this session" logins
 const REMEMBER_TTL = 400 * 24 * 60 * 60 * 1000; // remembered devices (the browser cookie cap)
+const KEEP_REQUESTS = 90 * 24 * 60 * 60 * 1000; // access requests that weren't approved
+const KEEP_PHOTOS = 30 * 24 * 60 * 60 * 1000; // photos no entry uses any more
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+const PHOTO_KEY = /^[a-z0-9-]+\.(jpg|webp|png)$/;
 const COOKIE = "rk_session";
 
 export default {
@@ -51,6 +54,11 @@ export default {
       console.error(err);
       return json({ error: "Something went wrong on the server." }, 500);
     }
+  },
+  // Once a day (the cron in wrangler.toml).
+  async scheduled(event, env) {
+    await clearOldData(env);
+    await clearOldPhotos(env);
   },
 };
 
@@ -120,7 +128,7 @@ function rowToEntry(row) {
 
 async function listEntries(env, ranking) {
   const { results } = await env.DB.prepare(
-    `SELECT e.*, (SELECT COUNT(*) FROM entry_history h WHERE h.entry_id = e.id AND h.action = 'edited') AS edits
+    `SELECT e.*, (SELECT COUNT(*) FROM entry_history h WHERE h.entry_id = e.id AND h.action = 'edited' AND h.changed_at >= e.created_at) AS edits
      FROM entries e WHERE e.ranking = ?`
   ).bind(ranking).all();
   return json({ entries: results.map(rowToEntry) });
@@ -134,11 +142,14 @@ async function badmintonBag(env) {
   return json({ items: results.map((r) => ({ ranking: r.ranking, ...rowToEntry(r) })) });
 }
 
-// Who made each change is only shown to the owner.
+// Who made each change is only shown to the owner. Once an entry's deleted nobody is sent its
+// history, even if a new one has the same id.
 async function entryHistory(req, env, ranking, id) {
   const owner = (await session(req, env))?.role === "owner";
   const { results } = await env.DB.prepare(
-    "SELECT action, snapshot, changed_at, editor FROM entry_history WHERE entry_id = ? AND ranking = ? ORDER BY changed_at, id"
+    `SELECT h.action, h.snapshot, h.changed_at, h.editor FROM entry_history h
+     JOIN entries e ON e.id = h.entry_id AND h.changed_at >= e.created_at
+     WHERE h.entry_id = ? AND h.ranking = ? ORDER BY h.changed_at, h.id`
   ).bind(id, ranking).all();
   return json({
     history: results.map((r) => ({
@@ -179,7 +190,7 @@ function cleanEntry(body, ranking) {
   if (!Object.keys(ratings).length) throw new HttpError(400, "Rate at least one category.");
 
   const photos = Array.isArray(body.photos)
-    ? body.photos.filter((k) => typeof k === "string" && /^[a-z0-9-]+\.(jpg|webp|png)$/.test(k)).slice(0, 20)
+    ? body.photos.filter((k) => typeof k === "string" && PHOTO_KEY.test(k)).slice(0, 20)
     : [];
 
   // Tags are optional; anything not in the allowed list is dropped.
@@ -314,18 +325,19 @@ async function uploadPhoto(req, env) {
   const body = await req.arrayBuffer();
   if (body.byteLength > MAX_PHOTO_BYTES) throw new HttpError(413, "That photo is over 8 MB.");
   const key = `${crypto.randomUUID()}.${ext}`;
-  await env.PHOTOS.put(key, body, { metadata: { contentType: req.headers.get("content-type") } });
+  await env.PHOTOS.put(key, body, { metadata: { contentType: req.headers.get("content-type"), uploadedAt: Date.now() } });
   return json({ key });
 }
 
 async function getPhoto(env, key) {
-  if (!/^[a-z0-9-]+\.(jpg|webp|png)$/.test(key)) throw new HttpError(404, "Not found.");
+  if (!PHOTO_KEY.test(key)) throw new HttpError(404, "Not found.");
   const { value, metadata } = await env.PHOTOS.getWithMetadata(key, "stream");
   if (!value) throw new HttpError(404, "Not found.");
   return new Response(value, {
     headers: {
       "content-type": metadata?.contentType || "image/jpeg",
       "cache-control": "public, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff",
     },
   });
 }
@@ -341,20 +353,27 @@ function randomHex(bytes) {
   return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Allow `limit` hits per `windowMs` for this key.
+// Allow `limit` hits per `windowMs` for this key. It's all one statement, so sending lots at the
+// same moment doesn't get any extra through.
 async function throttle(env, key, limit, windowMs, message) {
-  const now = Date.now();
-  const row = await env.DB.prepare("SELECT count, window_start FROM throttle WHERE key = ?").bind(key).first();
-  if (!row || now - row.window_start > windowMs) {
-    await env.DB.prepare("INSERT OR REPLACE INTO throttle (key, count, window_start) VALUES (?, 1, ?)").bind(key, now).run();
-    return;
-  }
-  if (row.count >= limit) throw new HttpError(429, message);
-  await env.DB.prepare("UPDATE throttle SET count = count + 1 WHERE key = ?").bind(key).run();
+  const { count } = await env.DB.prepare(
+    `INSERT INTO throttle (key, count, window_start) VALUES (?1, 1, ?2)
+     ON CONFLICT (key) DO UPDATE SET
+       count = CASE WHEN ?2 - window_start > ?3 THEN 1 ELSE count + 1 END,
+       window_start = CASE WHEN ?2 - window_start > ?3 THEN ?2 ELSE window_start END
+     RETURNING count`
+  ).bind(key, Date.now(), windowMs).first();
+  if (count > limit) throw new HttpError(429, message);
 }
 
+// One IPv6 connection gets billions of addresses that all start with the same four groups, so
+// those four are what's counted.
 function clientIp(req) {
-  return req.headers.get("cf-connecting-ip") || "local";
+  const ip = req.headers.get("cf-connecting-ip") || "local";
+  if (!ip.includes(":")) return ip;
+  const [start, end] = ip.split("::").map((half) => half.split(":"));
+  const groups = end ? [...start, ...Array(8 - start.length - end.length).fill("0"), ...end] : start;
+  return groups.slice(0, 4).join(":");
 }
 
 // Codes use letters and digits that can't be mixed up (no O/0, I/1/L).
@@ -456,12 +475,12 @@ async function login(req, env, url) {
     return startSession(req, env, url, !!body.remember, "owner", null);
   }
 
+  // Checking it and using it up is one statement, so two people can't get in with the same code.
   const row = await env.DB.prepare(
-    `SELECT c.email FROM login_codes c JOIN access_requests a ON a.email = c.email
-     WHERE c.code_hash = ? AND c.used = 0 AND a.status = 'approved'`
+    `DELETE FROM login_codes WHERE code_hash = ? AND used = 0
+     AND email IN (SELECT email FROM access_requests WHERE status = 'approved') RETURNING email`
   ).bind(hash).first();
   if (!row) throw new HttpError(400, "That code isn't right, or it's already been used. Each emailed code works once.");
-  await env.DB.prepare("UPDATE login_codes SET used = 1 WHERE code_hash = ?").bind(hash).run();
   return startSession(req, env, url, !!body.remember, "editor", row.email);
 }
 
@@ -496,11 +515,16 @@ async function decideRequest(req, env, url, email) {
     }
     return json({ ok: true, email, ...(await issueCode(env, url.origin, email)) });
   }
+  // Someone declined stays on the list for a while, so they can't just ask again. Removing someone
+  // deletes their email everywhere, including from the edit history.
   if (action === "decline" || action === "remove") {
     await env.DB.batch([
-      env.DB.prepare("UPDATE access_requests SET status = ?, wants_code = 0, decided_at = ? WHERE email = ?").bind(action === "decline" ? "declined" : "revoked", now, email),
-      env.DB.prepare("UPDATE login_codes SET used = 1 WHERE email = ?").bind(email),
+      action === "decline"
+        ? env.DB.prepare("UPDATE access_requests SET status = 'declined', wants_code = 0, decided_at = ? WHERE email = ?").bind(now, email)
+        : env.DB.prepare("DELETE FROM access_requests WHERE email = ?").bind(email),
+      env.DB.prepare("DELETE FROM login_codes WHERE email = ?").bind(email),
       env.DB.prepare("DELETE FROM sessions WHERE email = ?").bind(email),
+      forgetEditors(env),
     ]);
     return json({ ok: true });
   }
@@ -582,6 +606,47 @@ async function removeDevice(req, env, id) {
   if (s.role === "owner") await env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(id).run();
   else await env.DB.prepare("DELETE FROM sessions WHERE id = ? AND email = ?").bind(id, s.email).run();
   return json({ ok: true });
+}
+
+// ---------- daily clean-up ----------
+
+// Edits by anyone who isn't on the list any more.
+const forgetEditors = (env) =>
+  env.DB.prepare("UPDATE entry_history SET editor = 'someone since removed' WHERE editor LIKE '%@%' AND editor NOT IN (SELECT email FROM access_requests)");
+
+async function clearOldData(env) {
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM throttle WHERE window_start < ?").bind(now - 60 * 60 * 1000),
+    env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
+    // "revoked" and used codes are from before these were deleted straight away.
+    env.DB.prepare("DELETE FROM access_requests WHERE status = 'revoked' OR (status != 'approved' AND COALESCE(decided_at, created_at) < ?)").bind(now - KEEP_REQUESTS),
+    env.DB.prepare("DELETE FROM login_codes WHERE used = 1 OR email NOT IN (SELECT email FROM access_requests)"),
+    forgetEditors(env),
+  ]);
+}
+
+// Photos stay for a month after the last entry using them is edited or deleted, in case it needs
+// undoing. A new upload gets a day, as its entry might not be saved yet.
+async function clearOldPhotos(env) {
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT p.value AS key FROM entries, json_each(entries.photos) p
+     UNION
+     SELECT p.value FROM (
+       SELECT snapshot, COALESCE(LEAD(changed_at) OVER (PARTITION BY entry_id ORDER BY changed_at, id), changed_at) AS last_used FROM entry_history
+     ) h, json_each(h.snapshot, '$.photos') p WHERE h.last_used > ?`
+  ).bind(now - KEEP_PHOTOS).all();
+  const inUse = new Set(results.map((r) => r.key));
+  let cursor;
+  do {
+    const page = await env.PHOTOS.list({ cursor });
+    for (const { name, metadata } of page.keys) {
+      const isNew = now - (metadata?.uploadedAt ?? 0) < 24 * 60 * 60 * 1000;
+      if (PHOTO_KEY.test(name) && !inUse.has(name) && !isNew) await env.PHOTOS.delete(name);
+    }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
 }
 
 // ---------- helpers ----------
